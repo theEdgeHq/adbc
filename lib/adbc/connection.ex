@@ -60,6 +60,32 @@ defmodule Adbc.Connection do
   end
 
   @doc """
+  Stops the connection process after its active command and borrowed Arrow stream finish.
+
+  After it handles the close request, the connection rejects queued commands
+  and commands received while it waits for the stream with SQLSTATE `08003`.
+  Calls after the process exits follow normal `GenServer` behavior.
+  Concurrent close requests wait for the same shutdown. Use a borrowed stream
+  only within its callback. The connection releases its Arrow stream after
+  the callback returns or the borrower exits. The callback must finish before
+  it can wait for close.
+
+  Retained prepared statements can keep the native connection alive until
+  garbage collection. A supervisor can restart a permanent connection child
+  after it stops.
+  """
+  @spec close(t()) :: :ok
+  def close(conn) do
+    case GenServer.call(conn, :close, :infinity) do
+      :stream_owner -> raise ArgumentError, "Cannot close a connection from its stream callback"
+    end
+  catch
+    :exit, {reason, {GenServer, :call, [^conn, :close, :infinity]}}
+    when reason in [:normal, :noproc] ->
+      :ok
+  end
+
+  @doc """
   Get a string type option of the connection.
   """
   @spec get_string_option(pid(), atom() | String.t()) :: {:ok, String.t()} | {:error, String.t()}
@@ -897,7 +923,16 @@ defmodule Adbc.Connection do
     case GenServer.call(db, {:initialize_connection, conn}, :infinity) do
       {:ok, driver} ->
         Process.put(:adbc_driver, driver)
-        {:ok, %{conn: conn, lock: :none, queue: :queue.new(), ingest_counter: 0}}
+
+        {:ok,
+         %{
+           conn: conn,
+           lock: :none,
+           queue: :queue.new(),
+           queued_options: 0,
+           ingest_counter: 0,
+           closing?: false
+         }}
 
       {:error, reason} ->
         {:stop, error_to_exception(reason)}
@@ -905,42 +940,82 @@ defmodule Adbc.Connection do
   end
 
   @impl true
-  def handle_call({:stream, command}, from, state) do
-    state = update_in(state.queue, &:queue.in({:stream, command, from}, &1))
-    {:noreply, maybe_dequeue(state)}
-  end
+  def handle_call(:close, {borrower, _}, %{lock: {_, _, borrower}} = state),
+    do: {:reply, :stream_owner, state}
 
-  def handle_call({:command, command}, from, state) do
-    state = update_in(state.queue, &:queue.in({:command, command, from}, &1))
-    {:noreply, maybe_dequeue(state)}
-  end
+  def handle_call(:close, _from, %{lock: :none} = state),
+    do: {:stop, :normal, discard_queue(state)}
 
-  def handle_call({:option, func, args}, _from, state = %{conn: conn}) do
-    {:reply, Adbc.Helper.option(conn, func, args), state}
+  def handle_call(:close, _from, state),
+    do: {:noreply, discard_queue(state)}
+
+  def handle_call(_request, _from, %{closing?: true} = state),
+    do: {:reply, closed_error(), state}
+
+  def handle_call({:stream, command}, from, state),
+    do: {:noreply, enqueue(state, {:stream, command, from})}
+
+  def handle_call({:command, command}, from, state),
+    do: {:noreply, enqueue(state, {:command, command, from})}
+
+  def handle_call({:option, func, args}, from, state) do
+    if state.lock == :none and not :queue.is_empty(state.queue) do
+      state = %{state | queued_options: state.queued_options + 1}
+      {:noreply, enqueue(state, {:option, {func, args}, from})}
+    else
+      {:reply, Adbc.Helper.option(state.conn, func, args), state}
+    end
   end
 
   @impl true
-  def handle_cast({:unlock, ref}, %{lock: {ref, stream_ref}} = state) do
-    # We could let the GC be the one release it but,
-    # since a stream can be a large resource, we release
-    # it now and let the GC free the remaining resources.
-    Adbc.Nif.adbc_arrow_array_stream_release(stream_ref)
-    Process.demonitor(ref, [:flush])
-    {:noreply, maybe_dequeue(%{state | lock: :none})}
+  def handle_cast({:unlock, ref}, %{lock: {ref, stream_ref, _borrower}} = state) do
+    release_stream(state, ref, stream_ref)
   end
 
   @impl true
-  def handle_info({:DOWN, ref, _, _, _}, %{lock: {ref, stream_ref}} = state) do
-    Adbc.Nif.adbc_arrow_array_stream_release(stream_ref)
-    {:noreply, maybe_dequeue(%{state | lock: :none})}
+  def handle_info({:DOWN, ref, _, _, _}, %{lock: {ref, stream_ref, _borrower}} = state) do
+    release_stream(state, ref, stream_ref)
   end
 
-  def handle_info({:execute_on_gc, statement}, state) do
-    state = update_in(state.queue, &:queue.in({:command, {:execute_on_gc, statement}, nil}, &1))
-    {:noreply, maybe_dequeue(state)}
+  def handle_info(:dequeue, state), do: {:noreply, maybe_dequeue(state)}
+
+  def handle_info({:execute_on_gc, _statement}, %{closing?: true} = state),
+    do: {:noreply, state}
+
+  def handle_info({:execute_on_gc, statement}, state),
+    do: {:noreply, enqueue(state, {:command, {:execute_on_gc, statement}, nil})}
+
+  defp release_stream(state, monitor, stream_ref) do
+    Adbc.Nif.adbc_arrow_array_stream_release(stream_ref)
+    Process.demonitor(monitor, [:flush])
+    state = %{state | lock: :none}
+
+    if state.closing?, do: {:stop, :normal, state}, else: {:noreply, schedule_dequeue(state)}
   end
+
+  defp discard_queue(state) do
+    for {_, _, from} <- :queue.to_list(state.queue), from do
+      GenServer.reply(from, closed_error())
+    end
+
+    %{state | closing?: true, queue: :queue.new(), queued_options: 0}
+  end
+
+  defp closed_error(), do: {:error, %Adbc.Error{message: "Connection is closing", state: "08003"}}
 
   ## Queue helpers
+
+  defp enqueue(%{queue: queue} = state, item) do
+    updated = %{state | queue: :queue.in(item, queue)}
+
+    if :queue.is_empty(queue), do: maybe_dequeue(updated), else: updated
+  end
+
+  defp schedule_dequeue(state) do
+    # Let a queued close request run before starting another native operation.
+    unless :queue.is_empty(state.queue), do: send(self(), :dequeue)
+    state
+  end
 
   defp maybe_dequeue(%{lock: :none, queue: queue} = state) do
     case :queue.out(queue) do
@@ -950,7 +1025,11 @@ defmodule Adbc.Connection do
       {{:value, {:command, command, from}}, queue} ->
         {result, state} = handle_command(command, %{state | queue: queue})
         if from, do: GenServer.reply(from, result)
-        maybe_dequeue(state)
+        schedule_dequeue(state)
+
+      {{:value, {:option, {func, args}, from}}, queue} ->
+        GenServer.reply(from, Adbc.Helper.option(state.conn, func, args))
+        schedule_dequeue(%{state | queue: queue, queued_options: state.queued_options - 1})
 
       {{:value, {:stream, command, from}}, queue} ->
         {pid, _} = from
@@ -959,16 +1038,40 @@ defmodule Adbc.Connection do
           {:ok, stream_ref, rows_affected} when is_reference(stream_ref) ->
             unlock_ref = Process.monitor(pid)
             GenServer.reply(from, {:ok, self(), unlock_ref, stream_ref, rows_affected})
-            %{state | lock: {unlock_ref, stream_ref}, queue: queue}
+
+            run_options_during_stream(%{
+              state
+              | lock: {unlock_ref, stream_ref, pid},
+                queue: queue
+            })
 
           {:error, error} ->
             GenServer.reply(from, {:error, error})
-            maybe_dequeue(%{state | queue: queue})
+            schedule_dequeue(%{state | queue: queue})
         end
     end
   end
 
   defp maybe_dequeue(state), do: state
+
+  defp run_options_during_stream(%{queued_options: 0} = state), do: state
+
+  defp run_options_during_stream(state) do
+    queue =
+      :queue.filter(
+        fn
+          {:option, {func, args}, from} ->
+            GenServer.reply(from, Adbc.Helper.option(state.conn, func, args))
+            false
+
+          _command ->
+            true
+        end,
+        state.queue
+      )
+
+    %{state | queue: queue, queued_options: 0}
+  end
 
   defp handle_command({:prepare, query}, state) do
     with {:ok, stmt} <- create_statement(state.conn, query),
