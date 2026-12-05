@@ -7,7 +7,7 @@
 defmodule Adbc.MixProject do
   use Mix.Project
 
-  @version "0.12.1-edge.1"
+  @version "0.12.1-edge.2"
   @github_url "https://github.com/theEdgeHq/adbc"
 
   def project do
